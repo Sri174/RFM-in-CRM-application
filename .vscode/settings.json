@@ -1,0 +1,6 @@
+{
+  "python.analysis.extraPaths": [
+    "./",
+    "./ai_rfm_crm"
+  ]
+}
