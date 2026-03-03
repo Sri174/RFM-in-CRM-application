@@ -1,0 +1,106 @@
+{
+  "info": {
+    "_postman_id": "rfm-crm-important-apis",
+    "name": "RFM-CRM - Important APIs",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+    "description": "Minimal collection for testing the most important endpoints (health, RFM compute/persist, customers list)."
+  },
+  "item": [
+    {
+      "name": "Health - Root",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "http://200.1.50.241:8060/",
+          "protocol": "http",
+          "host": [
+            "200.1.50.241"
+          ],
+          "port": "8060",
+          "path": [
+            ""
+          ]
+        }
+      }
+    },
+    {
+      "name": "Compute RFM (read-only)",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "http://200.1.50.241:8060/api/rfm/compute",
+          "protocol": "http",
+          "host": [
+            "200.1.50.241"
+          ],
+          "port": "8060",
+          "path": [
+            "api",
+            "rfm",
+            "compute"
+          ]
+        }
+      },
+      "response": []
+    },
+    {
+      "name": "Persist RFM (write)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "http://200.1.50.241:8060/api/rfm/persist",
+          "protocol": "http",
+          "host": [
+            "200.1.50.241"
+          ],
+          "port": "8060",
+          "path": [
+            "api",
+            "rfm",
+            "persist"
+          ]
+        }
+      }
+    },
+    {
+      "name": "Customers - List (analytics)",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "http://200.1.50.241:8060/api/customers?limit=50&offset=0",
+          "protocol": "http",
+          "host": [
+            "200.1.50.241"
+          ],
+          "port": "8060",
+          "path": [
+            "api",
+            "customers"
+          ],
+          "query": [
+            { "key": "limit", "value": "50" },
+            { "key": "offset", "value": "0" }
+          ]
+        }
+      }
+    }
+  ]
+}

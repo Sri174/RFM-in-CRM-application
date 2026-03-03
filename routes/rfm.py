@@ -1,139 +1,249 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 import pandas as pd
+from datetime import datetime
+import logging
 
 from database import get_db
-from models import SalesTransaction, CustomerRfmSnapshot
-from services.rfm_service import compute_rfm
+from services.rfm_service import calculate_rfm
+from models.customer_rfm_snapshot import CustomerRfmSnapshot
+from rfm_utils import assign_segment, calculate_rfm_scores_and_segments, log_customer_debug_info
 
-router = APIRouter(prefix="/api/rfm", tags=["rfm"])
-
+router = APIRouter(
+    prefix="/api/rfm",
+    tags=["RFM"]
+)
 
 @router.get("/compute")
 def compute_rfm_all(db: Session = Depends(get_db)):
-    """Compute RFM for all customers and return a JSON list of RFM rows."""
+    """
+    Enterprise-level RFM compute API using snapshot tables.
+    Calculates RFM scores and customer segmentation.
+    """
     try:
-        qs = db.query(
-            SalesTransaction.invoice_no,
-            SalesTransaction.invoice_date,
-            SalesTransaction.customer_id,
-            SalesTransaction.net_amount,
-        ).all()
+        rfm_data = calculate_rfm(db)
 
-        if not qs:
-            return {"message": "No transactions found", "data": []}
+        if not rfm_data:
+            return {
+                "status": "success",
+                "message": "No customers found",
+                "total_customers": 0,
+                "data": [],
+                "timestamp": datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')
+            }
 
-        df = pd.DataFrame([{
-            "invoice_no": r.invoice_no,
-            "invoice_date": r.invoice_date,
-            "customer_id": r.customer_id,
-            "net_amount": r.net_amount or 0.0,
-        } for r in qs])
+        df = pd.DataFrame(rfm_data)
 
-        agg = df.groupby('customer_id').agg(
-            last_purchase_date=('invoice_date', 'max'),
-            total_transactions=('invoice_no', 'count'),
-            total_revenue=('net_amount', 'sum'),
-            avg_bill_value=('net_amount', 'mean'),
-        ).reset_index()
+        customer_count = len(df)
 
-        now = pd.Timestamp('now')
-        agg['recency_days'] = (now - pd.to_datetime(agg['last_purchase_date'])).dt.days
-        agg['recency_days'] = agg['recency_days'].fillna(99999).astype(int)
-        agg['frequency'] = agg['total_transactions']
-        agg['monetary'] = agg['total_revenue']
+        bins = 5 if customer_count >= 5 else customer_count
 
-        rfm_df = compute_rfm(agg, recency_col='recency_days', frequency_col='frequency', monetary_col='monetary')
+        df['r_score'] = pd.qcut(
+            df['recency'].rank(ascending=False, method='first'),
+            bins,
+            labels=False
+        ) + 1
 
-        def segment_from_score(row):
-            if row['r_score'] >= 4 and row['f_score'] >= 4 and row['m_score'] >= 4:
-                return 'champion'
-            if row['r_score'] >= 3 and row['f_score'] >= 3:
-                return 'loyal'
-            return 'needs_attention'
+        df['f_score'] = pd.qcut(
+            df['frequency'].rank(method='first'),
+            bins,
+            labels=False
+        ) + 1
 
-        rfm_df['segment'] = rfm_df.apply(segment_from_score, axis=1)
+        df['m_score'] = pd.qcut(
+            df['monetary'].rank(method='first'),
+            bins,
+            labels=False
+        ) + 1
 
-        result = rfm_df[['customer_id', 'last_purchase_date', 'recency_days', 'total_transactions', 'total_revenue', 'avg_bill_value', 'r_score', 'f_score', 'm_score', 'rfm_score', 'segment']]
-        return {"message": "rfm_computed", "data": result.to_dict(orient='records')}
+        # Use unified segmentation logic
+        segments = []
+        for _, row in df.iterrows():
+            segment = assign_segment(
+                int(row['r_score']),
+                int(row['f_score']),
+                int(row['m_score'])
+            )
+            segments.append(segment)
+            
+            # Add debug logging for troubleshooting
+            if hasattr(row, 'cardnumber'):
+                log_customer_debug_info(
+                    row.get('cardnumber', 'unknown'),
+                    int(row['r_score']),
+                    int(row['f_score']),
+                    int(row['m_score']),
+                    segment
+                )
+        
+        df['segment'] = segments
+        df['rfm_score'] = (
+            df['r_score'].astype(str) +
+            df['f_score'].astype(str) +
+            df['m_score'].astype(str)
+        )
 
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+        result = df.to_dict(orient="records")
+        
+        # Log segment distribution for debugging
+        segment_counts = df['segment'].value_counts().to_dict()
+        logging.info(f"RFM Compute - Segment distribution: {segment_counts}")
+
+        return {
+            "status": "success",
+            "message": "RFM analysis completed",
+            "total_customers": customer_count,
+            "data": result,
+            "timestamp": datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')
+        }
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=str(e)
+        )
+
+
+@router.get("/list")
+def get_rfm_list(db: Session = Depends(get_db)):
+    """
+    Get basic RFM list data without scoring and segmentation.
+    """
+    try:
+        rfm_data = calculate_rfm(db)
+
+        return {
+            "status": "success",
+            "message": "RFM list fetched",
+            "total_customers": len(rfm_data),
+            "data": rfm_data,
+            "timestamp": datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')
+        }
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=str(e)
+        )
 
 
 @router.post("/persist")
-def persist_rfm(db: Session = Depends(get_db)):
-    """Compute RFM for all customers and persist into `customer_rfm_snapshot` (upsert)."""
+def persist_rfm_data(db: Session = Depends(get_db)):
+    """
+    Compute RFM analysis and persist the results to the database.
+    
+    This endpoint:
+    1. Calculates RFM scores for all customers
+    2. Applies customer segmentation
+    3. Saves the results to customer_rfm_snapshot table
+    4. Returns a summary of the operation
+    
+    Use this endpoint to save RFM analysis results for historical tracking
+    and to enable efficient querying of customer segments.
+    """
     try:
-        qs = db.query(
-            SalesTransaction.invoice_no,
-            SalesTransaction.invoice_date,
-            SalesTransaction.customer_id,
-            SalesTransaction.net_amount,
-        ).all()
-        if not qs:
-            return {"message": "No transactions found", "persisted": 0}
+        # Calculate RFM data
+        rfm_data = calculate_rfm(db)
 
-        df = pd.DataFrame([{
-            "invoice_no": r.invoice_no,
-            "invoice_date": r.invoice_date,
-            "customer_id": r.customer_id,
-            "net_amount": r.net_amount or 0.0,
-        } for r in qs])
+        if not rfm_data:
+            return {
+                "status": "success",
+                "message": "No customers found to persist",
+                "total_customers": 0,
+                "persisted_records": 0,
+                "timestamp": datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')
+            }
 
-        agg = df.groupby('customer_id').agg(
-            last_purchase_date=('invoice_date', 'max'),
-            total_transactions=('invoice_no', 'count'),
-            total_revenue=('net_amount', 'sum'),
-            avg_bill_value=('net_amount', 'mean'),
-        ).reset_index()
+        df = pd.DataFrame(rfm_data)
+        customer_count = len(df)
 
-        now = pd.Timestamp('now')
-        agg['recency_days'] = (now - pd.to_datetime(agg['last_purchase_date'])).dt.days
-        agg['recency_days'] = agg['recency_days'].fillna(99999).astype(int)
-        agg['frequency'] = agg['total_transactions']
-        agg['monetary'] = agg['total_revenue']
+        # Calculate RFM scores
+        bins = 5 if customer_count >= 5 else customer_count
 
-        rfm_df = compute_rfm(agg, recency_col='recency_days', frequency_col='frequency', monetary_col='monetary')
+        df['r_score'] = pd.qcut(
+            df['recency'].rank(ascending=False, method='first'),
+            bins,
+            labels=False
+        ) + 1
 
-        def segment_from_score(row):
-            if row['r_score'] >= 4 and row['f_score'] >= 4 and row['m_score'] >= 4:
-                return 'champion'
-            if row['r_score'] >= 3 and row['f_score'] >= 3:
-                return 'loyal'
-            return 'needs_attention'
+        df['f_score'] = pd.qcut(
+            df['frequency'].rank(method='first'),
+            bins,
+            labels=False
+        ) + 1
 
-        rfm_df['segment'] = rfm_df.apply(segment_from_score, axis=1)
+        df['m_score'] = pd.qcut(
+            df['monetary'].rank(method='first'),
+            bins,
+            labels=False
+        ) + 1
 
-        persisted = 0
-        for _, r in rfm_df.iterrows():
-            customer_id = int(r['customer_id'])
-            snap = db.query(CustomerRfmSnapshot).filter(CustomerRfmSnapshot.customer_id == customer_id).one_or_none()
-            if snap is None:
-                snap = CustomerRfmSnapshot(
-                    customer_id=customer_id,
-                    last_purchase_date=r['last_purchase_date'],
-                    recency_days=int(r['recency_days']),
-                    total_transactions=int(r['total_transactions']),
-                    total_revenue=float(r['total_revenue']),
-                    avg_bill_value=float(r['avg_bill_value']),
-                    rfm_score=str(r['rfm_score']),
-                    segment=r['segment'],
-                )
-                db.add(snap)
-            else:
-                snap.last_purchase_date = r['last_purchase_date']
-                snap.recency_days = int(r['recency_days'])
-                snap.total_transactions = int(r['total_transactions'])
-                snap.total_revenue = float(r['total_revenue'])
-                snap.avg_bill_value = float(r['avg_bill_value'])
-                snap.rfm_score = str(r['rfm_score'])
-                snap.segment = r['segment']
-            persisted += 1
+        df['rfm_score'] = (
+            df['r_score'].astype(str) +
+            df['f_score'].astype(str) +
+            df['m_score'].astype(str)
+        )
 
+        # Apply unified segmentation logic
+        segments = []
+        for _, row in df.iterrows():
+            segment = assign_segment(
+                int(row['r_score']),
+                int(row['f_score']),
+                int(row['m_score'])
+            )
+            segments.append(segment)
+            
+            # Add debug logging for troubleshooting
+            log_customer_debug_info(
+                row.get('customer_id', 'unknown'),
+                int(row['r_score']),
+                int(row['f_score']),
+                int(row['m_score']),
+                segment
+            )
+        
+        df['segment'] = segments
+
+        # Clear existing RFM snapshot data
+        db.query(CustomerRfmSnapshot).delete()
+
+        # Persist new RFM data to database
+        persisted_count = 0
+        snapshot_timestamp = datetime.utcnow()
+        
+        for _, row in df.iterrows():
+            rfm_record = CustomerRfmSnapshot(
+                customer_id=row['customer_id'],
+                recency=row['recency'],
+                frequency=row['frequency'],
+                monetary=row['monetary'],
+                r_score=int(row['r_score']),
+                f_score=int(row['f_score']),
+                m_score=int(row['m_score']),
+                rfm_score=row['rfm_score'],
+                segment=row['segment'],
+                snapshot_date=snapshot_timestamp
+            )
+            db.add(rfm_record)
+            persisted_count += 1
+
+        # Commit all changes
         db.commit()
-        return {"message": "rfm_persisted", "persisted": persisted}
 
-    except Exception as exc:
+        return {
+            "status": "success",
+            "message": f"RFM analysis computed and persisted successfully",
+            "total_customers": customer_count,
+            "persisted_records": persisted_count,
+            "snapshot_date": snapshot_timestamp.strftime('%Y-%m-%d %H:%M:%S'),
+            "segments_summary": df['segment'].value_counts().to_dict(),
+            "timestamp": datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')
+        }
+
+    except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=str(exc))
+        raise HTTPException(
+            status_code=500,
+            detail=f"Error persisting RFM data: {str(e)}"
+        )

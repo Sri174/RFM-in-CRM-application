@@ -16,7 +16,7 @@ class Settings:
         self.db_host: str = os.getenv("DB_HOST", "200.1.50.113")
         self.db_port: int = int(os.getenv("DB_PORT", 3306))
         # default DB name set to the requested database
-        self.db_name: str = os.getenv("DB_NAME", "renocrmonline")
+        self.db_name: str = os.getenv("DB_NAME", "renocrm_ai")
 
     @property
     def database_url(self) -> str:
